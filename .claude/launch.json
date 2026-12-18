@@ -1,0 +1,12 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "presentation",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": ["-m", "http.server", "8321", "--directory", "/tmp/claude-1000/-home-mohannad-zayan-Desktop-CV-Course/555cc08c-de60-460d-a735-fb855ec81384/scratchpad"],
+      "port": 8321,
+      "url": "http://localhost:8321"
+    }
+  ]
+}
