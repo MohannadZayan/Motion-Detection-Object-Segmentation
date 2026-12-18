@@ -131,16 +131,10 @@ class App(ctk.CTk):
             self.stop()
             return
 
-        frame, motion, objects, uncertain = self.detector.process(frame)
+        frame, motion, _, _ = self.detector.process(frame)
 
         if motion:
-            if objects:
-                names = ", ".join(dict.fromkeys(objects))
-                self.set_status(f"Motion Detected: {names}", "#2ecc71")
-            elif uncertain:
-                self.set_status("Motion Detected: Unidentified", "#f39c12")
-            else:
-                self.set_status("Motion Detected", "#2ecc71")
+            self.set_status("Motion Detected", "#2ecc71")
         else:
             self.set_status("No motion", "#888888")
 

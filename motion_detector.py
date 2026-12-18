@@ -1,3 +1,5 @@
+from collections import Counter, deque
+
 import cv2
 from ultralytics import YOLO
 
@@ -11,7 +13,7 @@ class MotionDetector:
     movement stops — it stays "Motion Detected" for a few extra frames.
     """
 
-    def __init__(self, min_area=800, cooldown_frames=8, confidence=0.70):
+    def __init__(self, min_area=3000, cooldown_frames=8, confidence=0.60):
         self.min_area = min_area
         self.cooldown_frames = cooldown_frames
         self.confidence = confidence
@@ -20,8 +22,10 @@ class MotionDetector:
         self.motion_counter = 0
 
         self.model = YOLO("yolov8n.pt")
-        self._cached_objects = []
-        self._cached_uncertain = False
+
+        self._history = deque(maxlen=25)
+        self._stable_objects = []
+        self._stable_uncertain = False
 
     def _to_gray(self, frame):
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -36,7 +40,7 @@ class MotionDetector:
         if ix2 <= ix1 or iy2 <= iy1:
             return False
         intersection = (ix2 - ix1) * (iy2 - iy1)
-        return intersection > 0.3 * min(aw * ah, bw * bh)
+        return intersection > 0.5 * min(aw * ah, bw * bh)
 
     def process(self, frame):
         """
@@ -85,8 +89,8 @@ class MotionDetector:
         else:
             self.motion_counter = max(0, self.motion_counter - 1)
 
-        detected_objects = []
-        uncertain = False
+        frame_objects = []
+        frame_uncertain = False
 
         if motion_in_this_frame:
             results = self.model(frame, verbose=False)
@@ -103,29 +107,60 @@ class MotionDetector:
 
                     if conf >= self.confidence:
                         label = f"{cls_name} {conf:.0%}"
-                        detected_objects.append(cls_name)
-                        color = (0, 180, 255)
+                        frame_objects.append(cls_name)
+                        cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 180, 255), 2)
+                        (tw, th), _ = cv2.getTextSize(
+                            label, cv2.FONT_HERSHEY_SIMPLEX, 0.7, 2,
+                        )
+                        cv2.rectangle(
+                            frame, (x1, y1 - th - 10), (x1 + tw + 6, y1),
+                            (0, 180, 255), -1,
+                        )
+                        cv2.putText(
+                            frame, label, (x1 + 3, y1 - 5),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2,
+                        )
                     else:
-                        label = f"? {conf:.0%}"
-                        uncertain = True
-                        color = (100, 100, 200)
+                        frame_uncertain = True
 
-                    cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-                    (tw, th), _ = cv2.getTextSize(
-                        label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 1,
-                    )
-                    cv2.rectangle(
-                        frame, (x1, y1 - th - 8), (x1 + tw + 4, y1), color, -1,
-                    )
-                    cv2.putText(
-                        frame, label, (x1 + 2, y1 - 4),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1,
-                    )
+            self._history.append((frame_objects, frame_uncertain))
+            self._update_stable()
+        elif self.motion_counter == 0:
+            self._history.clear()
+            self._stable_objects = []
+            self._stable_uncertain = False
 
-            self._cached_objects = detected_objects
-            self._cached_uncertain = uncertain
-        elif self.motion_counter > 0:
-            detected_objects = self._cached_objects
-            uncertain = self._cached_uncertain
+        return frame, self.motion_counter > 0, self._stable_objects, self._stable_uncertain
 
-        return frame, self.motion_counter > 0, detected_objects, uncertain
+    def _update_stable(self):
+        """Pick the single most common label, with hysteresis to prevent flipping."""
+        counts = Counter()
+        any_uncertain = False
+        for objects, uncertain in self._history:
+            for name in objects:
+                counts[name] += 1
+            if uncertain:
+                any_uncertain = True
+
+        if counts:
+            best, best_count = counts.most_common(1)[0]
+            current = self._stable_objects[0] if self._stable_objects else None
+
+            if current is None:
+                # No label yet — accept the first confident detection immediately
+                self._stable_objects = [best]
+                self._stable_uncertain = False
+                return
+
+            if best_count >= 5:
+                if current and current in counts:
+                    if best != current and best_count < counts[current] + 4:
+                        return
+                self._stable_objects = [best]
+                self._stable_uncertain = False
+                return
+
+        if not self._stable_objects:
+            self._stable_uncertain = any_uncertain
+        else:
+            self._stable_uncertain = False
