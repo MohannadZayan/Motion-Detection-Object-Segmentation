@@ -137,13 +137,60 @@ below the threshold.
 (2) Low-confidence YOLO detections no longer draw any box or label on the video
 frame — only confident identifications produce visual annotations.
 
+### 8. Fragmented Motion Boxes on a Single Person
+
+**Problem:** A single moving person produced multiple small green boxes
+(one for the arm, one for the torso, one for the head) that jittered and
+snapped around independently instead of forming a clean single outline.
+
+**Solution:** Two layered fixes: (1) Increased the mask dilation from 2 to 6
+iterations so nearby motion pixels merge into one solid blob before contour
+detection. (2) Added a new `_merge_boxes` helper that iteratively combines any
+two bounding boxes that overlap or sit within 30 pixels of each other. One
+moving person now produces one clean green box.
+
+### 9. Two Overlapping Boxes per Object (Motion + Identification)
+
+**Problem:** Every moving object got **two** boxes drawn around it — the green
+motion box and the orange YOLO identification box — cluttering the frame.
+
+**Solution:** Restructured the drawing logic so each object gets exactly one
+box. When YOLO confidently identifies an object inside a motion region, the
+motion region is "claimed" and skipped — only the orange YOLO box with its
+label is drawn. Motion regions with no confident identification still get the
+green box as a fallback.
+
+### 10. Small Objects (Phone, Keys) Masked by Larger Objects (Person)
+
+**Problem:** When a user held a phone up to the webcam, only the "Person" label
+appeared — the phone was ignored. The label smoother was picking a single
+winner per frame, so "Person" (high confidence) always beat "Cell Phone"
+(moderate confidence).
+
+**Solution:** Three combined changes: (1) `_update_stable` now keeps **every**
+label that passes the vote threshold instead of picking one winner, so Person
+and Cell Phone can coexist. (2) Each confident YOLO detection draws its own
+box at its own coordinates, so the person-sized and phone-sized boxes render
+separately. (3) The overlap threshold was loosened from 50% to 35% so small
+objects nested inside a larger motion region still pass the filter.
+
+### 11. Detecting Too Much Subtle Motion
+
+**Problem:** The system was over-sensitive — small shifts, slight breathing
+movements, and pixel-level artifacts all triggered motion detection and
+caused label flicker.
+
+**Solution:** Raised both the pixel-difference threshold (25 → 40) and the
+minimum contour area (3,000 → 6,000 pixels). Only substantial, visible
+movement now registers as motion; subtle changes are ignored.
+
 ---
 
 ## Function Reference
 
 ### `motion_detector.py` — `MotionDetector` class
 
-#### `__init__(self, min_area=3000, cooldown_frames=8, confidence=0.60)`
+#### `__init__(self, min_area=6000, cooldown_frames=8, confidence=0.45)`
 
 Initializes the detector with tunable parameters:
 - `min_area`: Minimum contour area in pixels. Contours smaller than this are
@@ -155,6 +202,22 @@ Initializes the detector with tunable parameters:
 
 Also loads the YOLOv8 nano model (`yolov8n.pt`) and initializes the rolling
 history deque (capacity 25 frames) used for label smoothing.
+
+#### `_merge_boxes(self, boxes, pad=30)`
+
+Combines a list of bounding boxes into a smaller set of merged boxes, so that
+a single moving object fragmented into several contours produces one clean
+outline.
+
+**Logic:**
+1. Pop the first box off the list and treat it as the current "working" box.
+2. Loop over all remaining boxes. If any one overlaps the working box or sits
+   within `pad` pixels of it, expand the working box to cover both, remove the
+   other from the list, and mark `changed = True`.
+3. Repeat until a full pass completes with no changes — this handles chains of
+   boxes that only merge after an intermediate merge enables them.
+4. Add the final merged box to the output list and move on to the next
+   unprocessed box.
 
 #### `_to_gray(self, frame)`
 
@@ -171,10 +234,12 @@ Determines whether two bounding boxes overlap significantly. Each box is a tuple
 1. Compute the intersection rectangle by taking the max of the left/top edges
    and the min of the right/bottom edges.
 2. If the intersection has zero or negative area, return `False` immediately.
-3. Otherwise, compute the intersection area and compare it to 50% of the
+3. Otherwise, compute the intersection area and compare it to 35% of the
    smaller box's area. This threshold ensures that a YOLO detection must be
    substantially inside a motion region to count as "moving" — a parked car
-   whose box barely clips the edge of a motion contour is filtered out.
+   whose box barely clips the edge of a motion contour is filtered out, but
+   small objects (like a phone) nested inside a larger motion region still
+   pass the filter.
 
 #### `process(self, frame)`
 
@@ -194,74 +259,67 @@ The main pipeline — called once per video frame. Returns a tuple of
    lighting changes without reacting to fast-moving objects.
 
 4. **Difference and threshold:** Computes the absolute difference between the
-   background and the current frame, then applies a binary threshold (value 25)
-   to isolate strong changes. `cv2.dilate` expands the white regions so nearby
-   blobs merge into single objects.
+   background and the current frame, then applies a binary threshold (value 40)
+   to isolate strong changes. `cv2.dilate` is run with 6 iterations to
+   aggressively expand the white regions so fragmented motion regions from one
+   object merge into a single blob.
 
-5. **Contour detection and filtering (loop):**
-   ```python
-   for contour in contours:
-       if cv2.contourArea(contour) < self.min_area:
-           continue
-   ```
-   Iterates over every contour found in the binary mask. Contours with an area
-   below `min_area` (3000 pixels) are skipped — this filters out noise from
-   compression artifacts or subtle lighting shifts. Surviving contours get a
-   green bounding box drawn on the frame and are added to `motion_boxes`.
+5. **Contour detection, filtering, and merging:**
+   Every contour in the binary mask is iterated over; contours with an area
+   below `min_area` (6,000 pixels) are discarded as noise. The surviving boxes
+   are then passed through `_merge_boxes()` to combine any that overlap or sit
+   close together — so a single person fragmented into head/torso/arm contours
+   becomes one unified green box.
 
 6. **Cooldown counter:** If motion was found, the counter resets to
    `cooldown_frames` (8). Otherwise, it decrements by 1 each frame until it
    reaches 0. Motion is reported as active as long as the counter is above 0.
 
 7. **YOLO object identification (nested loop):**
-   ```python
-   for result in results:
-       for box in result.boxes:
-           ...
-           if not any(self._boxes_overlap(yolo_box, mb) for mb in motion_boxes):
-               continue
-           if conf >= self.confidence:
-               ...  # draw label, add to frame_objects
-           else:
-               frame_uncertain = True
-   ```
    This runs only when motion is active in the current frame:
    - The outer loop iterates over YOLO result batches (typically one).
    - The inner loop iterates over each detected bounding box within a result.
    - For each detection, it converts YOLO's `(x1, y1, x2, y2)` format to
-     `(x, y, w, h)` format, then checks overlap against every motion region
-     using `_boxes_overlap`. The `any()` call with a generator means it
-     short-circuits as soon as one motion box matches.
+     `(x, y, w, h)` format, then collects the indices of all motion boxes it
+     overlaps using `_boxes_overlap` (35% threshold).
    - If the detection does **not** overlap any motion region, it is a static
      background object and is skipped.
-   - If the confidence is above the threshold (0.60), the object name and
-     confidence percentage are drawn on the frame in an orange box, and the
-     name is added to `frame_objects`.
-   - If the confidence is below the threshold, no visual annotation is drawn,
-     but `frame_uncertain` is set to `True`.
+   - If the confidence is above the threshold (0.45), the detection's own
+     YOLO box, class name, and confidence are stored in `confident_detections`
+     and every matched motion box is marked as "claimed".
+   - If the confidence is below the threshold, `frame_uncertain` is set to
+     `True` but nothing is drawn.
 
-8. **History and smoothing:** The frame's detections are appended to the rolling
+8. **Drawing boxes (two-phase):**
+   - For each motion box **not** claimed by a confident identification, draw
+     the green motion box.
+   - For each confident detection, draw the orange YOLO box with the label
+     (e.g. `Car 87%`) at the YOLO box's actual coordinates. This ensures each
+     identified object gets exactly one correctly-sized box — never a duplicate
+     green + orange pair.
+
+9. **History and smoothing:** The frame's detections are appended to the rolling
    history, and `_update_stable()` is called to determine the smoothed output.
    When motion ends (counter hits 0), the history is cleared for a fresh start
    on the next motion event.
 
 #### `_update_stable(self)`
 
-Determines the stable (smoothed) label to report from the rolling history.
+Determines the stable (smoothed) set of labels to report from the rolling
+history. Multiple labels can be active at once (e.g. "Person" and "Cell Phone").
 
 **Logic:**
-1. Counts how many times each object name appears across all frames in the
-   history using a `Counter`.
-2. Tracks whether any frame had uncertain (below-threshold) detections.
-3. **First identification:** If no stable label exists yet, the first confident
-   detection is accepted immediately — no waiting for votes.
-4. **Majority vote with hysteresis:** If a stable label already exists, a new
-   label must appear in at least 5 of the 25 history frames AND must beat the
-   current label's count by at least 4 votes. This prevents the display from
-   bouncing between "Car" and "Truck" when YOLO is undecided.
-5. **Uncertain suppression:** If a stable label is already set, the uncertain
+1. Counts how many **frames** each object name appears in across the history.
+   Uses `set(objects)` per frame so a single frame with multiple of the same
+   object counts as 1 vote, not 2.
+2. Any label appearing in at least **8 of the last 25 frames** becomes stable
+   and is added to the output list.
+3. **First identification:** If no label has crossed the vote threshold yet
+   and the stable list is empty, the first confident detection is accepted
+   immediately — no ramp-up delay.
+4. **Uncertain suppression:** If any stable label is already set, the uncertain
    flag is forced to `False` — the system never drops back to "Unidentified"
-   once it has confidently identified something.
+   while it has confidently identified something.
 
 ---
 
@@ -317,9 +375,15 @@ by `update_frame()` to reflect the current motion state.
 
 ## Tuning
 
-| Parameter        | Default | Effect                                            |
-| ---------------- | ------- | ------------------------------------------------- |
-| `min_area`       | 3000    | Raise to ignore smaller movements                 |
-| `cooldown_frames`| 8       | Raise for longer "Motion Detected" linger          |
-| `confidence`     | 0.60    | Lower to identify more objects (more false labels) |
-| Background alpha | 0.05    | Raise for faster background adaptation             |
+| Parameter         | Default | Effect                                              |
+| ----------------- | ------- | --------------------------------------------------- |
+| `min_area`        | 6000    | Raise to ignore smaller movements                   |
+| `cooldown_frames` | 8       | Raise for longer "Motion Detected" linger           |
+| `confidence`      | 0.45    | Lower to identify more objects (more false labels)  |
+| Threshold value   | 40      | Pixel-diff cutoff. Lower to catch subtler motion    |
+| Dilate iterations | 6       | Raise to merge fragmented motion regions more       |
+| Merge pad         | 30 px   | Max gap between boxes that still merge into one     |
+| Overlap threshold | 0.35    | Fraction of a YOLO box that must sit over motion    |
+| Background alpha  | 0.05    | Raise for faster background adaptation              |
+| History size      | 25      | Smoothing window length                             |
+| Vote threshold    | 8       | Frames a label needs to appear in to become stable  |
